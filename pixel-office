@@ -1,0 +1,57 @@
+#!/bin/bash
+# Pixel Office: your coding agents as characters in a small office, in a normal terminal pane.
+# Works with the old Bash that macOS has.
+set -euo pipefail
+usage() { cat <<'U'
+pixel-office              show the office beside this pane, or hide it
+pixel-office SERVER       show the agents of another Rex server, such as user@machine or a label from "rex hosts"
+pixel-office --here       run in this pane instead of a new one (can be combined with SERVER)
+
+In Claude Code, type: ! pixel-office
+U
+}
+self=$0
+while [ -L "$self" ]; do link=$(readlink "$self"); case $link in /*) self=$link ;; *) self=$(dirname "$self")/$link ;; esac; done
+DIR=$(cd "$(dirname "$self")" && pwd)
+REX=${PO_REX:-$(command -v rex || true)}
+[ -n "$REX" ] || { [ -n "${REX_BIN_DIR:-}" ] && [ -x "$REX_BIN_DIR/rex" ] && REX=$REX_BIN_DIR/rex; } || { echo "I can't find the rex command."; exit 1; }
+here= host=
+# Nobody gives a pane this name by hand, so hiding the office never closes another pane.
+LABEL="▦ Pixel Office"
+for arg in "$@"; do
+  case $arg in
+    -h|--help) usage; exit ;;
+    --here) here=1 ;;
+    -*) usage; exit 2 ;;
+    *) [ -z "$host" ] || { usage; exit 2; }; host=$arg ;;
+  esac
+done
+json() { local v=${1//\\/\\\\}; printf '"%s"' "${v//\"/\\\"}"; }
+# PO_SERVER is for the tests: the Rex server that this pane belongs to.
+near() { "$REX" ${PO_SERVER:+-S "$PO_SERVER"} "$@"; }
+far() { if [ -n "$host" ]; then env -u REX_BLOCK -u REX_SESSION -u REX_SERVER "$REX" -S "$host" "$@"; else near "$@"; fi; }
+
+if [ -z "$here" ] && [ -n "${REX_BLOCK:-}" ]; then
+  was=$(near do -s "$REX_BLOCK" "$DIR/open.lua" block="$REX_BLOCK" label="$LABEL")
+  if [ "$was" = closed ] && [ -z "$host" ]; then echo "Pixel Office is hidden."; exit; fi
+  near split -s "$REX_BLOCK" -b "$REX_BLOCK" --split=right --ratio 32 --focus=false --label "$LABEL" \
+    --shell=none --env PO_REX="$REX" ${PO_SERVER:+--env PO_SERVER="$PO_SERVER"} ${REX_SERVER:+--env REX_SERVER="$REX_SERVER"} \
+    -- /bin/bash "$DIR/pixel-office" --here ${host:+"$host"} >/dev/null
+  echo "Pixel Office is open on the right${host:+, showing $host}. Run pixel-office again to hide it."
+  exit
+fi
+
+[ -t 0 ] && [ -t 1 ] || { echo "Run this in a terminal pane."; exit 1; }
+log=$(mktemp "${TMPDIR:-/tmp}/pixel-office.XXXXXX"); saved=$(stty -g)
+restore() { printf '\033[0m\033[?1006l\033[?1000l\033[?25h\033[?1049l'; stty "$saved"; rm -f "$log"; }
+trap restore EXIT; trap 'exit 130' INT TERM HUP
+stty -echo -icanon min 1 time 0
+printf '\033[?1049h\033[?25l\033[?1000h\033[?1006h\033[2J'
+while :; do
+  code=0
+  far do --all "$DIR/tui.lua" --args "{\"dir\":$(json "$DIR"),\"host\":$(json "$host"),\"block\":$(json "${REX_BLOCK:-}")}" 2>"$log" || code=$?
+  [ "$code" = 0 ] && exit 0
+  printf '\033[0m\033[2J\033[H Pixel Office: no answer from %s.\r\n Trying again every 5 seconds. Ctrl+C stops.\r\n\r\n ' "${host:-Rex}"
+  tail -5 "$log" | LC_ALL=C tr -d '\000-\010\013-\037\177' | cut -c1-300
+  sleep 5
+done
